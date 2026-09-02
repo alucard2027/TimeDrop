@@ -153,8 +153,9 @@ struct SettingsView: View {
 
     var body: some View {
         ZStack {
-            // MARK: - 1. 窗口拖拽支撑底板与 #fff 纯白 0.7 透明度质感毛玻璃
-            WindowDragBackgroundView()
+            // MARK: - 1. #fff 纯白 0.7 透明度质感毛玻璃
+            // 仅负责绘制；窗口拖动由顶部标题区的原生拖动层统一处理。
+            Color.clear
                 .background {
                     RoundedRectangle(cornerRadius: 24, style: .continuous)
                         // 以 #fff 纯白色为基调，搭配 0.7 透明度降低过度透明
@@ -570,15 +571,15 @@ struct SettingsView: View {
                 Button(action: onClose) {
                     ZStack {
                         Circle()
-                            .fill(isCloseHovered ? Color.black.opacity(0.08) : Color.black.opacity(0.04))
-                            .frame(width: 26, height: 26)
+                            .fill(isCloseHovered ? Color.black.opacity(0.14) : Color.black.opacity(0.08))
+                            .frame(width: 21.66, height: 21.66)
                             .overlay {
                                 Circle()
                                     .strokeBorder(Color.white.opacity(0.80), lineWidth: 0.5)
                             }
 
                         Image(systemName: "xmark")
-                            .font(.system(size: 10.5, weight: .bold))
+                            .font(.system(size: 8.75, weight: .black))
                             .foregroundStyle(isCloseHovered ? Color.primary : Color.secondary)
                     }
                 }
