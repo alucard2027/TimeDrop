@@ -1,4 +1,4 @@
-name: Time Drop
+name: TimeDrop
 options:
   bundleIdPrefix: com.timedrop
   deploymentTarget:
@@ -8,12 +8,14 @@ options:
   groupSortPosition: top
 
 settings:
+  ARCHS: "arm64 x86_64"
+  ONLY_ACTIVE_ARCH: NO
   SWIFT_VERSION: "6.0"
   ENABLE_HARDENED_RUNTIME: YES
   MACOSX_DEPLOYMENT_TARGET: "26.0"
 
 targets:
-  Time Drop:
+  TimeDrop:
     type: application
     platform: macOS
     deploymentTarget: "26.0"
@@ -21,7 +23,7 @@ targets:
       - path: TimeDrop
     settings:
       PRODUCT_BUNDLE_IDENTIFIER: com.timedrop.app
-      PRODUCT_NAME: Time Drop
+      PRODUCT_NAME: TimeDrop
       INFOPLIST_FILE: TimeDrop/Resources/Info.plist
       CODE_SIGN_STYLE: Automatic
       SWIFT_VERSION: "6.0"

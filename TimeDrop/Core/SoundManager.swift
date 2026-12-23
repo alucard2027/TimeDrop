@@ -12,12 +12,13 @@ enum PullSoundEffect: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
+    @MainActor
     var displayName: String {
         switch self {
-        case .clockwork: return "机械发条"
-        case .bubble: return "轻快气泡"
-        case .tick: return "清脆滴答"
-        case .mute: return "静音"
+        case .clockwork: return L10n.pullSoundClockwork
+        case .bubble: return L10n.pullSoundBubble
+        case .tick: return L10n.pullSoundTick
+        case .mute: return L10n.soundMute
         }
     }
 
@@ -40,13 +41,14 @@ enum CompletionSoundEffect: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
+    @MainActor
     var displayName: String {
         switch self {
-        case .glass: return "优雅风铃"
-        case .ping: return "清澈叮咚"
-        case .hero: return "欢庆提示"
-        case .bottle: return "空灵回响"
-        case .mute: return "静音"
+        case .glass: return L10n.completionSoundGlass
+        case .ping: return L10n.completionSoundPing
+        case .hero: return L10n.completionSoundHero
+        case .bottle: return L10n.completionSoundBottle
+        case .mute: return L10n.soundMute
         }
     }
 

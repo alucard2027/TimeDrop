@@ -1,179 +1,271 @@
 import AppKit
 import SwiftUI
 
-// MARK: - 专用偏好设置面板（支持成为 Key 窗口，获得 120Hz 硬件加速与即时键盘响应）
+// MARK: - 遵循《macOS应用设计规范》的原生隐藏标题栏偏好设置面板
+// 1. styleMask = [.titled, .closable, .miniaturizable, .fullSizeContentView]，隐藏标题栏文字且透明
+// 2. 边框、圆角、阴影、红绿灯均完全由 macOS 原生窗口框架渲染，无任何透明外延或旧式 Alpha 粗黑边
+// 3. 高度自适应：由 SwiftUI 测得自然高度后，顶边固定，16ms Smoothstep 缓动伸缩（0.24s）
+// 4. level = .normal、hidesOnDeactivate = false，失焦遵循系统 Z-Order，支持 ⌘W / Esc / 红灯关闭
 
-private final class SettingsPanel: NSPanel {
-    /// 使用窗口坐标表示的唯一可拖动区域，由控制器在创建窗口时设置。
-    var dragRegion: NSRect = .zero
-    private var dragStart: (mouseLocation: NSPoint, windowOrigin: NSPoint)?
+// MARK: - 偏好设置窗口（标准 NSWindow，与 Finder 边框和阴影完全同源）
 
+final class SettingsPanelWindow: NSWindow {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
-    override var becomesKeyOnlyIfNeeded: Bool {
-        get { false }
-        set {}
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+           event.charactersIgnoringModifiers == "w" {
+            SettingsWindowController.shared.dismiss()
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
     }
 
-    override func sendEvent(_ event: NSEvent) {
-        switch event.type {
-        case .leftMouseDown where event.clickCount == 1 && dragRegion.contains(event.locationInWindow):
-            // 在事件进入 NSHostingView/SwiftUI 前锁定起点，首个拖动手势立即生效。
-            dragStart = (convertPoint(toScreen: event.locationInWindow), frame.origin)
-            return
-
-        case .leftMouseDragged:
-            if let dragStart {
-                let currentMouseLocation = convertPoint(toScreen: event.locationInWindow)
-                let deltaX = currentMouseLocation.x - dragStart.mouseLocation.x
-                let deltaY = currentMouseLocation.y - dragStart.mouseLocation.y
-                setFrameOrigin(NSPoint(
-                    x: dragStart.windowOrigin.x + deltaX,
-                    y: dragStart.windowOrigin.y + deltaY
-                ))
-                return
-            }
-
-        case .leftMouseUp:
-            if dragStart != nil {
-                dragStart = nil
-                return
-            }
-
-        default:
-            break
-        }
-
-        super.sendEvent(event)
+    override func cancelOperation(_ sender: Any?) {
+        SettingsWindowController.shared.dismiss()
     }
 }
 
-/// 支持点击穿透透明阴影边缘的 Hosting 容器，彻底消除鬼影拦截
-private final class SettingsHostingView<Content: View>: NSHostingView<Content> {
-    var shadowPadding: CGFloat = 60
+// MARK: - Hosting 容器（首击即响应拖拽手柄）
 
+final class SettingsHostingView: NSHostingView<SettingsView> {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
-        true // 确保即使未激活时，首次点击也能直接响应
+        true
     }
 
+    override var mouseDownCanMoveWindow: Bool { false }
+
     override func hitTest(_ point: NSPoint) -> NSView? {
-        let cardRect = bounds.insetBy(dx: shadowPadding, dy: shadowPadding)
-        if !cardRect.contains(point) {
-            return nil // 允许点击穿透透明外围阴影，完美杜绝鬼影点击
+        let localPoint = convert(point, from: superview)
+        // 避开左上角原生红绿灯区域，避免拖拽手柄拦截红绿灯点击
+        if localPoint.y <= 136 && localPoint.x >= 80, let handle = dragHandle(in: self, at: localPoint) {
+            return handle
         }
         return super.hitTest(point)
     }
+
+    private func dragHandle(in view: NSView, at point: NSPoint) -> NSView? {
+        for child in view.subviews {
+            if child is SettingsDragHandle.Handle,
+               !child.isHidden,
+               child.bounds.contains(child.convert(point, from: self)) {
+                return child
+            }
+            if let found = dragHandle(in: child, at: point) {
+                return found
+            }
+        }
+        return nil
+    }
 }
 
-/// 管理偏好设置窗口
+// MARK: - 偏好设置窗口控制器
+
 @MainActor
 final class SettingsWindowController: NSObject, NSWindowDelegate {
 
     static let shared = SettingsWindowController()
 
-    private var panel: NSPanel?
-    private let autosaveName = "TimeDropSettingsWindow"
-    private let originStorageKey = "timedrop.settingsWindowOrigin"
-    private let shadowPadding: CGFloat = 60
+    private var window: SettingsPanelWindow?
+    private var heightTask: Task<Void, Never>?
+    private var requestedCardHeight: CGFloat?
+    private var lastContentHeight: CGFloat = 0
+    private var isChangingHeight = false
+
+    private let cardWidth = SettingsPanelMetrics.cardWidth
+    private let shadowExtent = SettingsPanelMetrics.shadowExtent
+    private let minCardHeight: CGFloat = 200
+    private let initialCardHeight: CGFloat = 600
+
+    private let topStorageKey = "timedrop.settingsWindowTopLeft.v2"
 
     func show() {
-        if let existing = panel, existing.isVisible {
-            existing.makeKeyAndOrderFront(nil)
+        if let window, window.isVisible {
+            ensureWindowOnScreen(window)
             NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
             return
         }
 
-        let settingsView = SettingsView { [weak self] in
-            self?.dismiss()
-        }
-
-        let contentWidth: CGFloat = 480
-        let contentHeight: CGFloat = 550
-        let windowWidth: CGFloat = contentWidth + (shadowPadding * 2)
-        let windowHeight: CGFloat = contentHeight + (shadowPadding * 2)
-
-        let p = SettingsPanel(
-            contentRect: NSRect(x: 0, y: 0, width: windowWidth, height: windowHeight),
-            styleMask: [.borderless],
+        let w = SettingsPanelWindow(
+            contentRect: NSRect(
+                x: 0,
+                y: 0,
+                width: cardWidth,
+                height: initialCardHeight
+            ),
+            styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
-        p.isFloatingPanel = false
-        p.level = .floating
-        p.hidesOnDeactivate = false
-        p.isOpaque = false
-        p.backgroundColor = .clear
-        
-        // 彻底根除系统 WindowServer 强制合成的 1px 灰色死线！
-        p.hasShadow = false
-        // 拖动只交给 SettingsPanel.sendEvent，避免多套机制争抢首个 mouseDown。
-        p.isMovableByWindowBackground = false
-        // 卡片顶部 72pt 为标题拖动区；右侧预留 54pt 给关闭按钮。
-        p.dragRegion = NSRect(
-            x: shadowPadding,
-            y: windowHeight - shadowPadding - 72,
-            width: contentWidth - 54,
-            height: 72
+        w.titleVisibility = .hidden
+        w.titlebarAppearsTransparent = true
+        w.titlebarSeparatorStyle = .none
+        w.standardWindowButton(.zoomButton)?.isEnabled = false
+        w.isMovable = true
+        w.isMovableByWindowBackground = false
+        // 使用标准 NSWindow 默认不透明背景与原生 WindowServer 边框/阴影
+        w.hasShadow = true
+        // 严格锁定 Layer 0，失焦遵从 macOS 原生 Z-Order 秩序
+        w.level = .normal
+        w.collectionBehavior = []
+        // 杜绝失焦自动隐藏
+        w.hidesOnDeactivate = false
+        w.isReleasedWhenClosed = false
+        w.delegate = self
+
+        let settingsView = SettingsView(
+            onClose: { [weak self] in self?.dismiss() },
+            onContentHeight: { [weak self] height in self?.updateCardHeight(for: height) }
         )
-        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary] // 严禁加入 .stationary，否则 macOS 会将窗口标记为静止不可拖动
-
         let hostingView = SettingsHostingView(rootView: settingsView)
-        hostingView.shadowPadding = shadowPadding
-        hostingView.frame = NSRect(x: 0, y: 0, width: windowWidth, height: windowHeight)
-        hostingView.autoresizingMask = [.width, .height]
-        p.contentView = hostingView
-        p.delegate = self
+        hostingView.sizingOptions = []
+        w.contentView = hostingView
 
-        // 首次显示前完成 SwiftUI/NSViewRepresentable 的挂载与布局，确保首个 mouseDown
-        // 能直接命中 SettingsView 中的原生拖动区域。
+        // 首次显示前完成挂载与布局，确保首击即能命中手柄
         hostingView.layoutSubtreeIfNeeded()
 
-        // 记忆窗口位置恢复
-        p.setFrameAutosaveName(autosaveName)
-        var restored = p.setFrameUsingName(autosaveName)
+        restorePosition(for: w)
+        ensureWindowOnScreen(w)
 
-        if !restored, let saved = UserDefaults.standard.array(forKey: originStorageKey) as? [Double], saved.count == 2 {
-            let origin = NSPoint(x: saved[0], y: saved[1])
-            if let targetScreen = NSScreen.screens.first(where: { $0.frame.contains(origin) }) ?? NSScreen.main {
-                let maxX = targetScreen.visibleFrame.maxX - windowWidth
-                let maxY = targetScreen.visibleFrame.maxY - windowHeight
-                let clampedX = max(targetScreen.visibleFrame.minX, min(origin.x, maxX))
-                let clampedY = max(targetScreen.visibleFrame.minY, min(origin.y, maxY))
-                p.setFrameOrigin(NSPoint(x: clampedX, y: clampedY))
-                restored = true
-            }
-        }
+        self.window = w
+        updateCardHeight(for: lastContentHeight)
 
-        if !restored {
-            p.center()
-        }
-
-        // 在窗口显示前保存强引用，窗口移动回调从第一帧起即可正常工作。
-        self.panel = p
-
+        w.alphaValue = 0
         NSApp.activate(ignoringOtherApps: true)
-        p.makeKeyAndOrderFront(nil)
-        p.makeKey()
+        w.makeKeyAndOrderFront(nil)
+        w.orderFrontRegardless()
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.18
+            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            w.animator().alphaValue = 1
+        }
     }
 
     func dismiss() {
+        guard let w = window else { return }
         saveCurrentPosition()
-        panel?.orderOut(nil)
-        panel = nil
+
+        heightTask?.cancel()
+        heightTask = nil
+        isChangingHeight = false
+        requestedCardHeight = nil
+        window = nil
+
+        // 规范：关闭时 0.12s easeIn 渐出，随后再 orderOut
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = 0.12
+            context.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            w.animator().alphaValue = 0
+        }, completionHandler: {
+            // 动画完成回调固定在主线程执行
+            MainActor.assumeIsolated {
+                w.orderOut(nil)
+            }
+        })
+    }
+
+    // MARK: - 高度自适应：顶边绝对固定 + 16ms Smoothstep 缓动
+
+    /// 根据 SwiftUI 测得的自然内容高度，平滑伸缩卡片高度（窗口高度 = 卡片 + 96pt 上下外延）
+    func updateCardHeight(for contentHeight: CGFloat) {
+        guard contentHeight > 0 else { return }
+        // 首次布局可能早于窗口赋值完成，先缓存，show() 挂载窗口后再应用
+        lastContentHeight = contentHeight
+        guard let window else { return }
+
+        // 屏幕可用空间安全夹取：卡片底边不越过屏幕可见区域底部，顶边不超过可见区域顶部
+        let visible = (window.screen ?? NSScreen.main)?.visibleFrame ?? .zero
+        let cardTop = window.frame.maxY - shadowExtent
+        let availableCardHeight = min(cardTop - visible.minY, visible.height)
+        let target = min(max(contentHeight, minCardHeight), max(minCardHeight, availableCardHeight))
+
+        guard requestedCardHeight != target else { return }
+        requestedCardHeight = target
+
+        heightTask?.cancel()
+        let startHeight = window.frame.height
+        let targetHeight = target + shadowExtent * 2
+        let top = window.frame.maxY
+        // 无障碍“减弱动态效果”模式下直接跳至终点
+        let duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.24
+        let began = Date.timeIntervalSinceReferenceDate
+
+        heightTask = Task { @MainActor [weak self, weak window] in
+            guard let self, let window else { return }
+            self.isChangingHeight = true
+
+            while true {
+                // 被新的高度任务取代时直接退出，标志位交由新任务管理
+                if Task.isCancelled { return }
+
+                let t = duration == 0 ? 1.0 : min(1.0, (Date.timeIntervalSinceReferenceDate - began) / duration)
+                // Smoothstep 三次平滑缓动：t * t * (3 - 2 * t)
+                let eased = t * t * (3.0 - 2.0 * t)
+                let height = startHeight + (targetHeight - startHeight) * eased
+
+                // 顶边绝对固定：frame.origin.y = frame.maxY - height
+                var frame = window.frame
+                frame.origin.y = top - height
+                frame.size.height = height
+                window.setFrame(frame, display: true, animate: false)
+
+                if t >= 1.0 {
+                    window.invalidateShadow()
+                    self.saveCurrentPosition()
+                    break
+                }
+                try? await Task.sleep(for: .milliseconds(16))
+            }
+
+            self.isChangingHeight = false
+        }
     }
 
     // MARK: - NSWindowDelegate
 
+    nonisolated func windowShouldClose(_ sender: NSWindow) -> Bool {
+        MainActor.assumeIsolated {
+            self.dismiss()
+        }
+        return false
+    }
+
     nonisolated func windowDidMove(_ notification: Notification) {
-        Task { @MainActor in
-            self.saveCurrentPosition()
+        MainActor.assumeIsolated {
+            // 高度缓动期间严禁持久化中间态坐标
+            if !self.isChangingHeight {
+                self.saveCurrentPosition()
+            }
         }
     }
 
+    // MARK: - 位置持久化与多屏自愈
+
     private func saveCurrentPosition() {
-        guard let p = panel else { return }
-        let origin = p.frame.origin
-        UserDefaults.standard.set([Double(origin.x), Double(origin.y)], forKey: originStorageKey)
-        p.saveFrame(usingName: autosaveName)
+        guard let w = window else { return }
+        let frame = w.frame
+        // 规范：保存左上角坐标 (minX, maxY)，窗口高度变化时顶边保持不动
+        UserDefaults.standard.set([Double(frame.minX), Double(frame.maxY)], forKey: topStorageKey)
+    }
+
+    private func restorePosition(for w: NSWindow) {
+        if let savedTop = UserDefaults.standard.array(forKey: topStorageKey) as? [Double], savedTop.count == 2 {
+            w.setFrameTopLeftPoint(NSPoint(x: savedTop[0], y: savedTop[1]))
+            return
+        }
+        // 首次启动无历史记录时居中
+        w.center()
+    }
+
+    /// 窗口外延允许部分超出可见区域（卡片本体仍需可见），以卡片边界做越界夹取
+    private func ensureWindowOnScreen(_ w: NSWindow) {
+        let screen = w.screen ?? NSScreen.main
+        guard let visible = screen?.visibleFrame else { return }
+        var frame = w.frame
+        frame.origin.x = max(visible.minX - shadowExtent, min(frame.minX, visible.maxX + shadowExtent - frame.width))
+        frame.origin.y = max(visible.minY - shadowExtent, min(frame.minY, visible.maxY + shadowExtent - frame.height))
+        w.setFrame(frame, display: true)
     }
 }

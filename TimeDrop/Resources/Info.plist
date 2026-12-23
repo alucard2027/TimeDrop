@@ -5,9 +5,16 @@
     <key>CFBundleIdentifier</key>
     <string>com.timedrop.app</string>
     <key>CFBundleName</key>
-    <string>Time Drop</string>
+    <string>TimeDrop</string>
     <key>CFBundleDisplayName</key>
-    <string>Time Drop</string>
+    <string>TimeDrop</string>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>zh-Hans</string>
+    <key>CFBundleLocalizations</key>
+    <array>
+        <string>zh-Hans</string>
+        <string>en</string>
+    </array>
     <key>CFBundleVersion</key>
     <string>1</string>
     <key>CFBundleShortVersionString</key>
@@ -22,8 +29,6 @@
     <string>AppIcon</string>
     <key>LSUIElement</key>
     <true/>
-    <key>NSUserNotificationAlertStyle</key>
-    <string>alert</string>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
     <key>LSMinimumSystemVersion</key>

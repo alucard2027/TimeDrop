@@ -9,19 +9,12 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     private let timerManager: TimerManager
     private var statusItem: NSStatusItem!
+    #if compiler(>=6.3)
+    private var expandedHandler: AnyObject?
+    #endif
+    private var isMenuShowing = false
+    private weak var activeMenu: NSMenu?
     private let dragOverlayController = DragOverlayController()
-
-    // MARK: - 拖拽状态追踪
-
-    private var dragTimer: Timer?
-    private var keyMonitorLocal: Any?
-    private var keyMonitorGlobal: Any?
-
-    private var isTracking = false
-    private var isDragging = false
-    private var startScreenPoint: NSPoint = .zero
-    private var anchorScreenPoint: NSPoint = .zero
-    private var currentDistance: CGFloat = 0
 
     init(timerManager: TimerManager) {
         self.timerManager = timerManager
@@ -36,244 +29,214 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         
         if let button = statusItem.button {
+            // macOS 27 起状态栏按钮的子视图不再收到 mouseDown，改用按钮自带 action（按下即触发）
             button.target = self
-            button.action = #selector(statusBarButtonClicked(_:))
-            // 关键：使按钮在鼠标按下的第一瞬间（MouseDown）就触发 Action，而非等到 MouseUp
-            button.sendAction(on: [.leftMouseDown, .rightMouseDown])
+            button.action = #selector(statusButtonPressed(_:))
+            button.sendAction(on: [.rightMouseUp])
+            // macOS 27：无 NSMenu 的状态栏项左键按下后由系统开启“展开界面会话”，通过该代理回调
+            #if compiler(>=6.3)
+            if #available(macOS 27.0, *) {
+                let handler = ExpandedInterfaceHandler(controller: self)
+                expandedHandler = handler
+                statusItem.expandedInterfaceDelegate = handler
+            }
+            #endif
         }
 
+        installPolling()
         updateAppearance()
     }
 
-    // MARK: - 按钮点击与按下处理
+    // MARK: - 左键拖拽跟踪
 
-    @objc private func statusBarButtonClicked(_ sender: NSStatusBarButton) {
-        guard let event = NSApp.currentEvent else { return }
+    #if compiler(>=6.3)
+    fileprivate func handleExpandedSessionBegan(_ cancel: () -> Void) {
+        // 点击（非拖拽）由系统开启会话；我们不展示展开界面，立即取消（菜单显示期间不取消，否则菜单会瞬间消失）
+        if !isMenuShowing { cancel() }
+        if NSEvent.modifierFlags.contains(.control) { showContextMenu() }
+    }
+    #endif
 
-        // 右键或按住 Control 键直接弹出菜单
-        if event.type == .rightMouseDown || event.modifierFlags.contains(.control) {
+    @objc private func statusButtonPressed(_ sender: NSStatusBarButton) {
+        let event = NSApp.currentEvent
+        if event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true {
             showContextMenu()
-            return
-        }
-
-        // 左键按下：开启拖拽追踪管线
-        if event.type == .leftMouseDown {
-            beginDragTracking(startEvent: event)
         }
     }
 
-    // MARK: - 拖拽追踪逻辑
+    // MARK: - 全局鼠标监听（macOS 27 起状态栏按下/拖动由系统接管，应用窗口收不到事件）
 
-    private func beginDragTracking(startEvent: NSEvent) {
-        guard let button = statusItem?.button else { return }
-
-        cleanupDragTracking()
-
-        self.isTracking = true
-        self.isDragging = false
-        self.currentDistance = 0
-        self.startScreenPoint = NSEvent.mouseLocation
-
-        let window = button.window
-        let frameInWindow = button.convert(button.bounds, to: nil)
-        let frameInScreen = window?.convertToScreen(frameInWindow) ?? NSRect(origin: startScreenPoint, size: button.bounds.size)
-        self.anchorScreenPoint = NSPoint(x: frameInScreen.midX, y: frameInScreen.minY)
-
-        // 监听 ESC 键取消拖拽 (Local + Global)
-        self.keyMonitorLocal = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            if event.keyCode == UInt16(kVK_Escape) {
-                Task { @MainActor [weak self] in
-                    self?.cancelDrag()
-                }
-                return nil
-            }
-            return event
-        }
-
-        self.keyMonitorGlobal = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            if event.keyCode == UInt16(kVK_Escape) {
-                Task { @MainActor [weak self] in
-                    self?.cancelDrag()
-                }
-            }
-        }
-
-        // 使用 60fps 高频定时器在 .common 模式下持续检测硬件鼠标状态（跨应用、跨全屏窗口 100% 有效）
-        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.pollMouseStatus()
-            }
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        self.dragTimer = timer
+    private var trackState = TrackState()
+    private struct TrackState {
+        var active = false
+        var isDragging = false
+        var distance: CGFloat = 0
+        var start = NSPoint.zero
+        var anchor = NSPoint.zero
+        var screen: NSScreen?
     }
 
-    private func pollMouseStatus() {
-        guard isTracking,
-              let button = statusItem?.button else { return }
+    private var pollTimer: Timer?
+    private var isHighFrequencyPolling = false
+    private var lastLeftDown = false
 
-        // 1. 硬件级按键状态检测：检查 ESC 键 (53) 是否被按下
-        if CGEventSource.keyState(.combinedSessionState, key: CGKeyCode(kVK_Escape)) {
-            cancelDrag()
-            return
+    /// 轮询左键状态：空闲 30Hz 低功耗待机，按下图标后切到 60Hz 保障拖拽丝滑跟手
+    private func installPolling(highFrequency: Bool = false) {
+        if pollTimer != nil, isHighFrequencyPolling == highFrequency { return }
+        pollTimer?.invalidate()
+        isHighFrequencyPolling = highFrequency
+
+        let interval = highFrequency ? (1.0 / 60.0) : (1.0 / 30.0)
+        let t = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.pollMouse() }
         }
+        t.tolerance = highFrequency ? 0 : 0.01
+        RunLoop.main.add(t, forMode: .common)
+        pollTimer = t
+    }
 
-        // 2. 检测鼠标左键物理按下状态 (1: 左键)
-        let isLeftPressed = (NSEvent.pressedMouseButtons & 1) != 0
-
-        // 鼠标已松开 -> 结束拖拽
-        if !isLeftPressed {
-            finishDrag()
-            return
+    private func pollMouse() {
+        let down = NSEvent.pressedMouseButtons & 1 != 0
+        if down && !lastLeftDown {
+            handleMouse(type: .leftMouseDown, keyCode: 0)
+        } else if down && trackState.active {
+            handleMouse(type: .leftMouseDragged, keyCode: 0)
+        } else if !down && lastLeftDown {
+            handleMouse(type: .leftMouseUp, keyCode: 0)
         }
-
-        let screen = button.window?.screen ?? NSScreen.main ?? NSScreen.screens.first ?? NSScreen()
-        let curLoc = NSEvent.mouseLocation
-        let dy = startScreenPoint.y - curLoc.y
-        let dx = curLoc.x - startScreenPoint.x
-
-        let pullDist = sqrt(dx * dx + dy * dy)
-        let distance = dy > -25 ? pullDist : 0
-        self.currentDistance = distance
-
-        // 超过微小位移死区（6px）激活全屏拉绳与卡片预览
-        if !isDragging && distance > 6 {
-            isDragging = true
-            dragOverlayController.show(on: screen, anchorScreenPoint: anchorScreenPoint)
-        }
-
-        if isDragging {
-            // 触发拉线机械发条音效反馈
-            SoundManager.shared.handleDragDisplacement(distance: distance)
-
-            dragOverlayController.update(
-                currentMouseScreenPoint: curLoc,
-                anchorScreenPoint: anchorScreenPoint,
-                distance: distance
-            )
-            CATransaction.flush()
+        lastLeftDown = down
+        if trackState.active, CGEventSource.keyState(.combinedSessionState, key: CGKeyCode(kVK_Escape)) {
+            handleMouse(type: .keyDown, keyCode: UInt16(kVK_Escape))
         }
     }
 
-    private func finishDrag() {
-        guard isTracking else { return }
-        let wasDragging = isDragging
-        let finalDist = currentDistance
+    /// 拉绳起点：图标中心（有倒计时文字时按钮变宽，图标靠左，不能取整个按钮中心）
+    private func iconAnchorPoint(in frame: NSRect) -> NSPoint {
+        var x = frame.midX
+        if let button = statusItem?.button, let window = button.window,
+           button.imagePosition != .noImage, let image = button.image {
+            let iconRect = button.cell?.imageRect(forBounds: button.bounds)
+            let width = iconRect?.width ?? image.size.width
+            let minX = iconRect?.minX ?? ((button.bounds.width - width) / 2)
+            let inWindow = button.convert(NSRect(x: minX, y: 0, width: width, height: button.bounds.height), to: nil)
+            x = window.convertToScreen(inWindow).midX
+        }
+        return NSPoint(x: x, y: frame.minY)
+    }
 
-        cleanupDragTracking()
+    private func buttonScreenFrame() -> NSRect? {
+        guard let button = statusItem?.button, let window = button.window else { return nil }
+        return window.convertToScreen(button.convert(button.bounds, to: nil))
+    }
 
-        if wasDragging {
-            dragOverlayController.hide()
-            if finalDist >= DragDistanceMapper.cancelThreshold {
-                let seconds = DragDistanceMapper.seconds(fromPixels: finalDist)
-                if seconds > 0 {
-                    timerManager.start(duration: seconds)
-                    updateAppearance()
+    private func handleMouse(type: NSEvent.EventType, keyCode: UInt16) {
+        let loc = NSEvent.mouseLocation
+        switch type {
+        case .leftMouseDown:
+            let frame = buttonScreenFrame()
+            guard let frame, frame.insetBy(dx: -2, dy: -2).contains(loc),
+                  !NSEvent.modifierFlags.contains(.control),
+                  // 按住 Command 拖动是系统的“调整状态栏图标位置”手势，不能当作拉绳设定倒计时
+                  !NSEvent.modifierFlags.contains(.command) else { return }
+            let screen = NSScreen.screens.first { $0.frame.contains(loc) } ?? NSScreen.main
+            trackState = TrackState(active: true, start: loc,
+                                    anchor: iconAnchorPoint(in: frame), screen: screen)
+            installPolling(highFrequency: true)
+            SoundManager.shared.resetDragSoundTracking()
+        case .leftMouseDragged:
+            guard trackState.active, let screen = trackState.screen else { return }
+            let dy = trackState.start.y - loc.y
+            let dx = loc.x - trackState.start.x
+            let pullDist = sqrt(dx * dx + dy * dy)
+            let distance = dy > -25 ? pullDist : 0
+            trackState.distance = distance
+            if !trackState.isDragging && distance > 6 {
+                trackState.isDragging = true
+                dragOverlayController.show(on: screen, anchorScreenPoint: trackState.anchor)
+            }
+            if trackState.isDragging {
+                SoundManager.shared.handleDragDisplacement(distance: distance)
+                dragOverlayController.update(currentMouseScreenPoint: loc,
+                                             anchorScreenPoint: trackState.anchor,
+                                             distance: distance)
+                CATransaction.flush()
+            }
+        case .leftMouseUp:
+            guard trackState.active else { return }
+            let st = trackState
+            trackState = TrackState()
+            installPolling(highFrequency: false)
+            if st.isDragging {
+                dragOverlayController.hide()
+                SoundManager.shared.resetDragSoundTracking()
+                if st.distance >= DragDistanceMapper.cancelThreshold {
+                    let seconds = DragDistanceMapper.seconds(fromPixels: st.distance)
+                    if seconds > 0 {
+                        timerManager.start(duration: seconds)
+                        updateAppearance()
+                    }
                 }
             }
-        }
-        // 普通左键单击不弹出菜单（仅限右键触发菜单）
-    }
-
-    private func cancelDrag() {
-        guard isTracking else { return }
-        cleanupDragTracking()
-        dragOverlayController.hide()
-    }
-
-    private func cleanupDragTracking() {
-        isTracking = false
-        isDragging = false
-        SoundManager.shared.resetDragSoundTracking()
-        dragTimer?.invalidate()
-        dragTimer = nil
-
-        if let monitor = keyMonitorLocal {
-            NSEvent.removeMonitor(monitor)
-            keyMonitorLocal = nil
-        }
-        if let monitor = keyMonitorGlobal {
-            NSEvent.removeMonitor(monitor)
-            keyMonitorGlobal = nil
+        case .keyDown:
+            if trackState.active, keyCode == UInt16(kVK_Escape) {
+                if trackState.isDragging {
+                    dragOverlayController.hide()
+                    SoundManager.shared.resetDragSoundTracking()
+                }
+                trackState = TrackState()
+                installPolling(highFrequency: false)
+            }
+        default: break
         }
     }
 
-    // MARK: - 状态栏圆环进度图标动态生成
+    // MARK: - 状态栏倒计时器图标动态生成 (原生带缺口造型 · 原生自适应单色模板)
 
-    /// 生成状态栏圆环图标（支持空闲纯圆环、倒计时进度环与暂停微标）
-    private func makeStatusRingImage(progress: Double, isRunning: Bool, isPaused: Bool) -> NSImage {
+    /// 生成原生风格倒计时器图标（SF Symbol `timer`，带缺口与指针造型，isTemplate = true 自适应菜单栏黑白色）
+    private func makeStatusTimerImage(isRunning: Bool, isPaused: Bool) -> NSImage {
+        let pointSize: CGFloat = 13.5
+        let config = NSImage.SymbolConfiguration(pointSize: pointSize, weight: .medium)
+
+        if let symbolImage = NSImage(systemSymbolName: "timer", accessibilityDescription: "TimeDrop")?.withSymbolConfiguration(config) {
+            symbolImage.isTemplate = true
+            return symbolImage
+        }
+
+        // 兜底降级：若系统符号不可用，绘制原生带缺口倒计时器造型
         let size = NSSize(width: 17, height: 17)
-        let image = NSImage(size: size, flipped: false) { rect in
+        let fallback = NSImage(size: size, flipped: false) { rect in
             guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
-
             let center = CGPoint(x: rect.midX, y: rect.midY)
             let radius: CGFloat = 6.2
-            let lineWidth: CGFloat = 1.9
+            let lineWidth: CGFloat = 1.8
 
-            if !isRunning && !isPaused {
-                // MARK: 空闲状态：纯净通透的高清圆环
-                ctx.setLineWidth(lineWidth)
-                ctx.setStrokeColor(NSColor.labelColor.cgColor)
-                ctx.strokeEllipse(in: CGRect(
-                    x: center.x - radius,
-                    y: center.y - radius,
-                    width: radius * 2,
-                    height: radius * 2
-                ))
-                return true
-            }
-
-            // MARK: 运行/暂停状态：背景暗轨 + 动态进度弧线
-            // 1. 底层浅色完整圆环轨道 (Track)
             ctx.setLineWidth(lineWidth)
-            ctx.setStrokeColor(NSColor.labelColor.withAlphaComponent(0.25).cgColor)
-            ctx.strokeEllipse(in: CGRect(
-                x: center.x - radius,
-                y: center.y - radius,
-                width: radius * 2,
-                height: radius * 2
-            ))
+            ctx.setLineCap(.round)
+            ctx.setStrokeColor(NSColor.labelColor.cgColor)
 
-            // 2. 动态进度弧线 (从 12 点钟顺时针呈现倒计时进度)
-            let clamped = min(max(progress, 0.0), 1.0)
-            if clamped > 0.005 {
-                let path = NSBezierPath()
-                let startAngle: CGFloat = 90.0 // 12 点钟方向
-                let endAngle: CGFloat = 90.0 - CGFloat(clamped * 360.0)
+            // 绘制带有缺口的圆弧 (约 300 度弧线，顶部左侧留出 60 度缺口)
+            let path = CGMutablePath()
+            path.addArc(
+                center: center,
+                radius: radius,
+                startAngle: CGFloat(-Double.pi / 2),
+                endAngle: CGFloat(Double.pi * 1.15),
+                clockwise: false
+            )
+            ctx.addPath(path)
+            ctx.strokePath()
 
-                path.appendArc(
-                    withCenter: center,
-                    radius: radius,
-                    startAngle: startAngle,
-                    endAngle: endAngle,
-                    clockwise: true
-                )
-                path.lineWidth = lineWidth
-                path.lineCapStyle = .round
-                NSColor.labelColor.setStroke()
-                path.stroke()
-            }
-
-            // 3. 暂停状态提示微标 (圆环中心绘制微型暂停双竖条)
-            if isPaused {
-                let barWidth: CGFloat = 1.6
-                let barHeight: CGFloat = 4.8
-                let barSpacing: CGFloat = 2.0
-                let barY = center.y - barHeight / 2
-
-                let leftBar = CGRect(x: center.x - barSpacing / 2 - barWidth, y: barY, width: barWidth, height: barHeight)
-                let rightBar = CGRect(x: center.x + barSpacing / 2, y: barY, width: barWidth, height: barHeight)
-
-                ctx.setFillColor(NSColor.labelColor.cgColor)
-                ctx.fill(leftBar)
-                ctx.fill(rightBar)
-            }
+            // 绘制指向缺口方向的指针
+            ctx.setStrokeColor(NSColor.labelColor.cgColor)
+            ctx.beginPath()
+            ctx.move(to: center)
+            ctx.addLine(to: CGPoint(x: center.x - 3.0, y: center.y + 3.0))
+            ctx.strokePath()
 
             return true
         }
-
-        image.isTemplate = true
-        return image
+        fallback.isTemplate = true
+        return fallback
     }
 
     // MARK: - 外观更新
@@ -281,80 +244,227 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     func updateAppearance() {
         guard let button = statusItem?.button else { return }
 
-        if timerManager.isRunning || timerManager.isPaused {
-            let text = timerManager.statusBarDisplayString
-            let isPaused = timerManager.isPaused
-            let progress = timerManager.progress
+        if let primary = timerManager.primaryTimer {
+            let isPaused = primary.isPaused
 
-            button.image = makeStatusRingImage(progress: progress, isRunning: true, isPaused: isPaused)
+            button.image = makeStatusTimerImage(isRunning: !isPaused, isPaused: isPaused)
             button.imagePosition = .imageLeading
 
             let attrs: [NSAttributedString.Key: Any] = [
                 .font: NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .semibold),
-                .foregroundColor: NSColor.labelColor
+                .foregroundColor: isPaused ? NSColor.secondaryLabelColor : NSColor.labelColor
             ]
-            button.attributedTitle = NSAttributedString(string: " \(text)", attributes: attrs)
+            button.attributedTitle = NSAttributedString(string: " \(primary.formattedRemaining)", attributes: attrs)
             button.needsDisplay = true
         } else {
             button.attributedTitle = NSAttributedString(string: "")
             button.title = ""
-            button.image = makeStatusRingImage(progress: 0, isRunning: false, isPaused: false)
+            button.image = makeStatusTimerImage(isRunning: false, isPaused: false)
             button.imagePosition = .imageOnly
             button.needsDisplay = true
         }
     }
 
-    // MARK: - 定时刷新状态栏
+    // MARK: - 按需刷新状态栏（基于 @Observable，空闲时零定时器唤醒）
 
     private func observeTimerUpdates() {
-        let t = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+        withObservationTracking { [weak self] in
+            guard let self else { return }
+            _ = self.timerManager.timers
+        } onChange: { [weak self] in
             Task { @MainActor [weak self] in
-                self?.updateAppearance()
+                guard let self else { return }
+                self.updateAppearance()
+                self.refreshOpenMenuTimerItems()
+                self.observeTimerUpdates()
             }
         }
-        RunLoop.main.add(t, forMode: .common)
     }
 
-    // MARK: - 上下文菜单 (系统级对齐与高亮)
+    // MARK: - 上下文菜单 (系统级对齐、高亮与原生 SF Symbols)
 
-    private func showContextMenu() {
+    private func makeMenuIcon(_ name: String) -> NSImage? {
+        let config = NSImage.SymbolConfiguration(pointSize: 13, weight: .regular)
+        let image = NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(config)
+            ?? NSImage(systemSymbolName: name, accessibilityDescription: nil)
+        image?.isTemplate = true
+        return image
+    }
+
+    private func makeTimerMenuRowTitle(for timer: CountdownTimer) -> NSAttributedString {
+        let totalText = DragDistanceMapper.formatDuration(seconds: timer.totalSeconds)
+        let title = L10n.menuTimerRowTitle(
+            remaining: timer.formattedRemaining,
+            totalText: totalText,
+            isPaused: timer.isPaused
+        )
+        return NSAttributedString(
+            string: title,
+            attributes: [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .regular)
+            ]
+        )
+    }
+
+    private func refreshOpenMenuTimerItems() {
+        guard isMenuShowing, let menu = activeMenu else { return }
+        let lookup = Dictionary(uniqueKeysWithValues: timerManager.timers.map { ($0.id, $0) })
+
+        for item in menu.items {
+            guard item.hasSubmenu, let id = item.representedObject as? UUID else { continue }
+            if let timer = lookup[id] {
+                item.attributedTitle = makeTimerMenuRowTitle(for: timer)
+                item.image = makeMenuIcon(timer.isPaused ? "pause.circle" : "timer")
+            } else {
+                item.isHidden = true
+            }
+        }
+    }
+
+    private static func ensureMenuImagesVisible(in menu: NSMenu) {
+        for item in menu.items {
+            #if compiler(>=6.3)
+            if #available(macOS 27.0, *), item.image != nil {
+                item.preferredImageVisibility = .visible
+            }
+            #endif
+            if let submenu = item.submenu {
+                ensureMenuImagesVisible(in: submenu)
+            }
+        }
+    }
+
+    func showContextMenu() {
         let menu = NSMenu()
         menu.delegate = self
 
-        if timerManager.isRunning || timerManager.isPaused {
-            let pauseTitle = timerManager.isPaused ? "▶️ 继续倒计时" : "⏸ 暂停倒计时"
-            menu.addItem(NSMenuItem(
-                title: pauseTitle,
-                action: #selector(togglePause),
-                keyEquivalent: ""
-            ).configured { $0.target = self })
+        let sortedTimers = timerManager.sortedTimers
+
+        if sortedTimers.count == 1, let single = sortedTimers.first {
+            // 单个倒计时：保持极致简洁的一级快捷操作
+            let pauseTitle = single.isPaused ? L10n.menuResumeTimer : L10n.menuPauseTimer
+            let pauseIconName = single.isPaused ? "play.fill" : "pause.fill"
 
             menu.addItem(NSMenuItem(
-                title: "⏹ 取消倒计时",
-                action: #selector(cancelTimer),
+                title: pauseTitle,
+                action: #selector(toggleSingleTimerPause(_:)),
                 keyEquivalent: ""
-            ).configured { $0.target = self })
+            ).configured {
+                $0.target = self
+                $0.representedObject = single.id
+                $0.image = makeMenuIcon(pauseIconName)
+            })
+
+            menu.addItem(NSMenuItem(
+                title: L10n.menuCancelTimer,
+                action: #selector(cancelSingleTimer(_:)),
+                keyEquivalent: ""
+            ).configured {
+                $0.target = self
+                $0.representedObject = single.id
+                $0.image = makeMenuIcon("xmark.circle")
+            })
+
+            menu.addItem(.separator())
+        } else if sortedTimers.count > 1 {
+            // 多个倒计时：按到期顺序逐项展示，悬停子菜单进行单独控制
+            for timer in sortedTimers {
+                let rowItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+                rowItem.representedObject = timer.id
+                rowItem.attributedTitle = makeTimerMenuRowTitle(for: timer)
+                rowItem.image = makeMenuIcon(timer.isPaused ? "pause.circle" : "timer")
+                rowItem.submenu = buildTimerSubmenu(for: timer)
+                menu.addItem(rowItem)
+            }
+
+            menu.addItem(.separator())
+
+            if timerManager.hasRunningTimer {
+                menu.addItem(NSMenuItem(
+                    title: L10n.menuPauseAll,
+                    action: #selector(pauseAllTimers),
+                    keyEquivalent: ""
+                ).configured {
+                    $0.target = self
+                    $0.image = makeMenuIcon("pause.fill")
+                })
+            }
+
+            if timerManager.hasPausedTimer {
+                menu.addItem(NSMenuItem(
+                    title: L10n.menuResumeAll,
+                    action: #selector(resumeAllTimers),
+                    keyEquivalent: ""
+                ).configured {
+                    $0.target = self
+                    $0.image = makeMenuIcon("play.fill")
+                })
+            }
+
+            menu.addItem(NSMenuItem(
+                title: L10n.menuCancelAll,
+                action: #selector(cancelAllTimers),
+                keyEquivalent: ""
+            ).configured {
+                $0.target = self
+                $0.image = makeMenuIcon("xmark.circle")
+            })
 
             menu.addItem(.separator())
         }
 
         menu.addItem(NSMenuItem(
-            title: "偏好设置...",
+            title: L10n.menuPreferences,
             action: #selector(openPreferences),
             keyEquivalent: ","
-        ).configured { $0.target = self })
+        ).configured {
+            $0.target = self
+            $0.image = makeMenuIcon("gearshape")
+        })
 
         menu.addItem(.separator())
 
         menu.addItem(NSMenuItem(
-            title: "退出 Time Drop",
+            title: L10n.menuQuit,
             action: #selector(NSApplication.terminate(_:)),
             keyEquivalent: "q"
-        ))
+        ).configured {
+            $0.image = makeMenuIcon("power")
+        })
+
+        Self.ensureMenuImagesVisible(in: menu)
 
         // 通过设置 statusItem.menu 并 performClick，系统会自动精确对齐状态栏底部并附带原生选中高亮
+        isMenuShowing = true
+        activeMenu = menu
         statusItem.menu = menu
         statusItem.button?.performClick(nil)
+    }
+
+    private func buildTimerSubmenu(for timer: CountdownTimer) -> NSMenu {
+        let submenu = NSMenu()
+
+        submenu.addItem(NSMenuItem(
+            title: timer.isPaused ? L10n.menuResume : L10n.menuPause,
+            action: #selector(toggleSingleTimerPause(_:)),
+            keyEquivalent: ""
+        ).configured {
+            $0.target = self
+            $0.representedObject = timer.id
+            $0.image = makeMenuIcon(timer.isPaused ? "play.fill" : "pause.fill")
+        })
+
+        submenu.addItem(NSMenuItem(
+            title: L10n.menuCancelSingleTimer,
+            action: #selector(cancelSingleTimer(_:)),
+            keyEquivalent: ""
+        ).configured {
+            $0.target = self
+            $0.representedObject = timer.id
+            $0.image = makeMenuIcon("xmark.circle")
+        })
+
+        return submenu
     }
 
     @objc private func openPreferences() {
@@ -369,20 +479,35 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     nonisolated func menuDidClose(_ menu: NSMenu) {
         Task { @MainActor in
             self.statusItem.menu = nil
+            self.activeMenu = nil
+            self.isMenuShowing = false
         }
     }
 
-    @objc private func togglePause() {
-        if timerManager.isPaused {
-            timerManager.resume()
-        } else {
-            timerManager.pause()
-        }
+    @objc private func toggleSingleTimerPause(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? UUID else { return }
+        timerManager.togglePause(id: id)
         updateAppearance()
     }
 
-    @objc private func cancelTimer() {
-        timerManager.cancel()
+    @objc private func cancelSingleTimer(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? UUID else { return }
+        timerManager.cancel(id: id)
+        updateAppearance()
+    }
+
+    @objc private func pauseAllTimers() {
+        timerManager.pauseAll()
+        updateAppearance()
+    }
+
+    @objc private func resumeAllTimers() {
+        timerManager.resumeAll()
+        updateAppearance()
+    }
+
+    @objc private func cancelAllTimers() {
+        timerManager.cancelAll()
         updateAppearance()
     }
 
@@ -407,3 +532,24 @@ private extension NSMenuItem {
         return self
     }
 }
+
+// MARK: - macOS 27 状态栏展开界面会话代理
+
+#if compiler(>=6.3)
+@available(macOS 27.0, *)
+@MainActor
+final class ExpandedInterfaceHandler: NSObject, @MainActor NSStatusItemExpandedInterfaceDelegate {
+    private weak var controller: StatusBarController?
+
+    init(controller: StatusBarController) {
+        self.controller = controller
+    }
+
+    func statusItem(_ statusItem: NSStatusItem, didBegin expandedInterfaceSession: NSStatusItemExpandedInterfaceSession) {
+        controller?.handleExpandedSessionBegan { expandedInterfaceSession.cancel() }
+    }
+
+    func statusItemDidEndExpandedInterfaceSession(_ statusItem: NSStatusItem, animated: Bool) {
+    }
+}
+#endif

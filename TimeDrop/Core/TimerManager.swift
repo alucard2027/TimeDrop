@@ -3,6 +3,55 @@ import UserNotifications
 import AppKit
 import Observation
 
+/// 单个倒计时条目模型
+struct CountdownTimer: Identifiable, Codable, Equatable, Sendable {
+    let id: UUID
+    var totalSeconds: Int
+    var remainingSeconds: Int
+    var isPaused: Bool
+    var targetEndDate: Date?
+    let createdAt: Date
+
+    init(
+        id: UUID = UUID(),
+        totalSeconds: Int,
+        remainingSeconds: Int,
+        isPaused: Bool = false,
+        targetEndDate: Date? = nil,
+        createdAt: Date = Date()
+    ) {
+        self.id = id
+        self.totalSeconds = totalSeconds
+        self.remainingSeconds = remainingSeconds
+        self.isPaused = isPaused
+        self.targetEndDate = targetEndDate
+        self.createdAt = createdAt
+    }
+
+    /// 格式化剩余时间：>= 1小时显示 "H:MM:SS"，否则 "MM:SS"
+    var formattedRemaining: String {
+        let clamped = max(0, remainingSeconds)
+        let h = clamped / 3600
+        let m = (clamped % 3600) / 60
+        let s = clamped % 60
+        if h > 0 {
+            return String(format: "%d:%02d:%02d", h, m, s)
+        } else {
+            return String(format: "%02d:%02d", m, s)
+        }
+    }
+
+    /// 剩余进度 0.0 ~ 1.0
+    var progress: Double {
+        guard totalSeconds > 0 else { return 0 }
+        return Double(remainingSeconds) / Double(totalSeconds)
+    }
+
+    var notificationIdentifier: String {
+        "timedrop.completion.\(id.uuidString)"
+    }
+}
+
 @MainActor
 @Observable
 final class TimerManager {
@@ -10,25 +59,25 @@ final class TimerManager {
     // MARK: - 持久化存储 Key
 
     private enum StorageKey {
-        static let hasActiveTimer = "timedrop.hasActiveTimer"
-        static let targetEndDate = "timedrop.targetEndDate"
-        static let totalSeconds = "timedrop.totalSeconds"
-        static let isPaused = "timedrop.isPaused"
-        static let pausedRemainingSeconds = "timedrop.pausedRemainingSeconds"
+        /// 多倒计时持久化数组（JSON）
+        static let timersV2 = "timedrop.timers.v2"
+
+        // 旧版单倒计时 Key（用于平滑迁移）
+        static let legacyHasActiveTimer = "timedrop.hasActiveTimer"
+        static let legacyTargetEndDate = "timedrop.targetEndDate"
+        static let legacyTotalSeconds = "timedrop.totalSeconds"
+        static let legacyIsPaused = "timedrop.isPaused"
+        static let legacyPausedRemainingSeconds = "timedrop.pausedRemainingSeconds"
+        static let legacyNotificationID = "timedrop.completion"
     }
 
     // MARK: - 公开状态
 
-    var remainingSeconds: Int = 0
-    var totalSeconds: Int = 0
-    var isRunning: Bool = false
-    var isPaused: Bool = false
-
-    /// 目标结束时间戳 (用于与自然时间强同步)
-    var targetEndDate: Date?
+    /// 所有活跃倒计时（运行中 + 已暂停）
+    private(set) var timers: [CountdownTimer] = []
 
     /// 倒计时完成时回调（由外部注入，触发持续弹窗）
-    var onCompletion: (() -> Void)?
+    var onCompletion: ((CountdownTimer) -> Void)?
 
     // MARK: - 私有
 
@@ -55,175 +104,296 @@ final class TimerManager {
 
     // MARK: - 计算属性
 
-    /// 状态栏显示字符串
-    /// 运行中：>= 1小时显示 "H:MM:SS"，否则 "M:SS"
+    var hasTimers: Bool { !timers.isEmpty }
+    var activeCount: Int { timers.count }
+    var hasRunningTimer: Bool { timers.contains { !$0.isPaused } }
+    var hasPausedTimer: Bool { timers.contains { $0.isPaused } }
+    var allPaused: Bool { !timers.isEmpty && timers.allSatisfy { $0.isPaused } }
+
+    /// 按优先级排序：运行中在前（最快到期优先），已暂停在后（剩余最短优先）
+    var sortedTimers: [CountdownTimer] {
+        timers.sorted { lhs, rhs in
+            if lhs.isPaused != rhs.isPaused {
+                return !lhs.isPaused
+            }
+            if lhs.remainingSeconds != rhs.remainingSeconds {
+                return lhs.remainingSeconds < rhs.remainingSeconds
+            }
+            return lhs.createdAt < rhs.createdAt
+        }
+    }
+
+    /// 状态栏主展示的倒计时（最快到期的运行中倒计时；若全部暂停则取剩余最短者）
+    var primaryTimer: CountdownTimer? {
+        sortedTimers.first
+    }
+
+    /// 状态栏显示主时间字符串
     var statusBarDisplayString: String {
-        guard isRunning || isPaused else { return "" }
-        let h = remainingSeconds / 3600
-        let m = (remainingSeconds % 3600) / 60
-        let s = remainingSeconds % 60
-        if h > 0 {
-            return String(format: "%d:%02d:%02d", h, m, s)
-        } else {
-            return String(format: "%02d:%02d", m, s)
-        }
+        primaryTimer?.formattedRemaining ?? ""
     }
 
-    /// 进度 0.0 ~ 1.0
-    var progress: Double {
-        guard totalSeconds > 0 else { return 0 }
-        return Double(remainingSeconds) / Double(totalSeconds)
+    /// 除主倒计时外剩余的倒计时数量（用于展示 "+N"）
+    var additionalTimerCount: Int {
+        max(0, timers.count - 1)
     }
 
-    // MARK: - 控制
+    // MARK: - 新增与单个倒计时控制
 
-    func start(duration seconds: Int) {
-        cancel()
-        guard seconds > 0 else { return }
+    /// 新增并启动一个倒计时（追加模式，不覆盖已有倒计时）
+    @discardableResult
+    func start(duration seconds: Int) -> CountdownTimer? {
+        guard seconds > 0 else { return nil }
 
-        let endDate = Date().addingTimeInterval(Double(seconds))
-        self.targetEndDate = endDate
-        self.remainingSeconds = seconds
-        self.totalSeconds = seconds
-        self.isRunning = true
-        self.isPaused = false
+        let now = Date()
+        let endDate = now.addingTimeInterval(Double(seconds))
+        let timer = CountdownTimer(
+            totalSeconds: seconds,
+            remainingSeconds: seconds,
+            isPaused: false,
+            targetEndDate: endDate,
+            createdAt: now
+        )
 
+        timers.append(timer)
         persistState()
-        scheduleNotification(at: endDate, durationSeconds: seconds)
-        scheduleTicker()
+        scheduleNotification(for: timer)
+        ensureTickerState()
+        return timer
     }
 
-    func pause() {
-        guard isRunning, !isPaused else { return }
-        isPaused = true
-        ticker?.invalidate()
-        ticker = nil
+    func pause(id: UUID) {
+        guard let index = timers.firstIndex(where: { $0.id == id }),
+              !timers[index].isPaused else { return }
 
-        // 计算当前暂停时锁定的剩余秒数
-        if let target = targetEndDate {
+        var item = timers[index]
+        if let target = item.targetEndDate {
             let diff = Int(ceil(target.timeIntervalSinceNow))
-            remainingSeconds = max(0, diff)
+            item.remainingSeconds = max(1, diff)
         }
+        item.isPaused = true
+        item.targetEndDate = nil
+        timers[index] = item
 
+        clearPendingNotification(for: item.id)
         persistState()
-        clearPendingNotification()
+        ensureTickerState()
     }
 
-    func resume() {
-        guard isRunning, isPaused, remainingSeconds > 0 else { return }
-        isPaused = false
+    func resume(id: UUID) {
+        guard let index = timers.firstIndex(where: { $0.id == id }),
+              timers[index].isPaused,
+              timers[index].remainingSeconds > 0 else { return }
 
-        let endDate = Date().addingTimeInterval(Double(remainingSeconds))
-        self.targetEndDate = endDate
+        var item = timers[index]
+        item.isPaused = false
+        item.targetEndDate = Date().addingTimeInterval(Double(item.remainingSeconds))
+        timers[index] = item
 
+        scheduleNotification(for: item)
         persistState()
-        scheduleNotification(at: endDate, durationSeconds: totalSeconds)
-        scheduleTicker()
+        ensureTickerState()
     }
 
-    func cancel() {
-        ticker?.invalidate()
-        ticker = nil
-        isRunning = false
-        isPaused = false
-        remainingSeconds = 0
-        totalSeconds = 0
-        targetEndDate = nil
-
-        clearPersistedState()
-        clearPendingNotification()
+    func togglePause(id: UUID) {
+        guard let item = timers.first(where: { $0.id == id }) else { return }
+        if item.isPaused {
+            resume(id: id)
+        } else {
+            pause(id: id)
+        }
     }
 
-    func addTime(seconds: Int) {
-        guard isRunning else { return }
+    func cancel(id: UUID) {
+        guard let index = timers.firstIndex(where: { $0.id == id }) else { return }
+        timers.remove(at: index)
+
+        clearPendingNotification(for: id)
+        persistState()
+        ensureTickerState()
+    }
+
+    func addTime(id: UUID, seconds: Int) {
+        guard seconds > 0,
+              let index = timers.firstIndex(where: { $0.id == id }) else { return }
+
+        var item = timers[index]
         let maxSecs = DragDistanceMapper.maxSeconds
-        remainingSeconds = min(remainingSeconds + seconds, maxSecs)
-        totalSeconds = max(totalSeconds, remainingSeconds)
 
-        if !isPaused {
-            let newEndDate = Date().addingTimeInterval(Double(remainingSeconds))
-            self.targetEndDate = newEndDate
-            scheduleNotification(at: newEndDate, durationSeconds: totalSeconds)
+        if !item.isPaused, let target = item.targetEndDate {
+            let currentRemaining = max(0, Int(ceil(target.timeIntervalSinceNow)))
+            item.remainingSeconds = min(currentRemaining + seconds, maxSecs)
+            item.totalSeconds = max(item.totalSeconds, item.remainingSeconds)
+            item.targetEndDate = Date().addingTimeInterval(Double(item.remainingSeconds))
+            scheduleNotification(for: item)
+        } else {
+            item.remainingSeconds = min(item.remainingSeconds + seconds, maxSecs)
+            item.totalSeconds = max(item.totalSeconds, item.remainingSeconds)
         }
+
+        timers[index] = item
         persistState()
+    }
+
+    // MARK: - 批量控制
+
+    func pauseAll() {
+        var changed = false
+        for index in timers.indices where !timers[index].isPaused {
+            var item = timers[index]
+            if let target = item.targetEndDate {
+                let diff = Int(ceil(target.timeIntervalSinceNow))
+                item.remainingSeconds = max(1, diff)
+            }
+            item.isPaused = true
+            item.targetEndDate = nil
+            timers[index] = item
+            clearPendingNotification(for: item.id)
+            changed = true
+        }
+        guard changed else { return }
+        persistState()
+        ensureTickerState()
+    }
+
+    func resumeAll() {
+        var changed = false
+        let now = Date()
+        for index in timers.indices where timers[index].isPaused && timers[index].remainingSeconds > 0 {
+            var item = timers[index]
+            item.isPaused = false
+            item.targetEndDate = now.addingTimeInterval(Double(item.remainingSeconds))
+            timers[index] = item
+            scheduleNotification(for: item)
+            changed = true
+        }
+        guard changed else { return }
+        persistState()
+        ensureTickerState()
+    }
+
+    func cancelAll() {
+        let ids = timers.map { $0.notificationIdentifier } + [StorageKey.legacyNotificationID]
+        timers.removeAll()
+        UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: ids)
+        persistState()
+        ensureTickerState()
     }
 
     // MARK: - 状态持久化与自然时间恢复
 
     private func persistState() {
         let defaults = UserDefaults.standard
-        defaults.set(true, forKey: StorageKey.hasActiveTimer)
-        defaults.set(totalSeconds, forKey: StorageKey.totalSeconds)
-        defaults.set(isPaused, forKey: StorageKey.isPaused)
-        if let target = targetEndDate {
-            defaults.set(target.timeIntervalSince1970, forKey: StorageKey.targetEndDate)
-        }
-        defaults.set(remainingSeconds, forKey: StorageKey.pausedRemainingSeconds)
-    }
-
-    private func clearPersistedState() {
-        let defaults = UserDefaults.standard
-        defaults.removeObject(forKey: StorageKey.hasActiveTimer)
-        defaults.removeObject(forKey: StorageKey.targetEndDate)
-        defaults.removeObject(forKey: StorageKey.totalSeconds)
-        defaults.removeObject(forKey: StorageKey.isPaused)
-        defaults.removeObject(forKey: StorageKey.pausedRemainingSeconds)
-    }
-
-    /// 应用启动时恢复自然时间倒计时（即使 App 被退出或重启，也能精确同步自然时间）
-    func restoreState() {
-        let defaults = UserDefaults.standard
-        guard defaults.bool(forKey: StorageKey.hasActiveTimer) else { return }
-
-        let savedTotal = defaults.integer(forKey: StorageKey.totalSeconds)
-        guard savedTotal > 0 else {
-            clearPersistedState()
+        if timers.isEmpty {
+            defaults.removeObject(forKey: StorageKey.timersV2)
             return
         }
+        if let data = try? JSONEncoder().encode(timers) {
+            defaults.set(data, forKey: StorageKey.timersV2)
+        }
+    }
 
-        self.totalSeconds = savedTotal
-        let paused = defaults.bool(forKey: StorageKey.isPaused)
+    private func clearLegacyState() {
+        let defaults = UserDefaults.standard
+        defaults.removeObject(forKey: StorageKey.legacyHasActiveTimer)
+        defaults.removeObject(forKey: StorageKey.legacyTargetEndDate)
+        defaults.removeObject(forKey: StorageKey.legacyTotalSeconds)
+        defaults.removeObject(forKey: StorageKey.legacyIsPaused)
+        defaults.removeObject(forKey: StorageKey.legacyPausedRemainingSeconds)
+        UNUserNotificationCenter.current().removePendingNotificationRequests(
+            withIdentifiers: [StorageKey.legacyNotificationID]
+        )
+    }
 
-        if paused {
-            // 处于暂停状态：恢复锁定的剩余秒数
-            let savedRemaining = defaults.integer(forKey: StorageKey.pausedRemainingSeconds)
-            self.remainingSeconds = max(1, savedRemaining)
-            self.isRunning = true
-            self.isPaused = true
-        } else {
-            // 处于运行状态：基于自然时间结束时刻做时间差对齐
-            let endTimestamp = defaults.double(forKey: StorageKey.targetEndDate)
-            guard endTimestamp > 0 else {
-                clearPersistedState()
-                return
+    /// 应用启动时恢复自然时间倒计时（支持从旧版单倒计时平滑迁移）
+    func restoreState() {
+        let defaults = UserDefaults.standard
+        var loaded: [CountdownTimer] = []
+
+        if let data = defaults.data(forKey: StorageKey.timersV2),
+           let decoded = try? JSONDecoder().decode([CountdownTimer].self, from: data) {
+            loaded = decoded
+        } else if defaults.bool(forKey: StorageKey.legacyHasActiveTimer) {
+            // 平滑迁移旧版单倒计时状态
+            let savedTotal = defaults.integer(forKey: StorageKey.legacyTotalSeconds)
+            if savedTotal > 0 {
+                let paused = defaults.bool(forKey: StorageKey.legacyIsPaused)
+                if paused {
+                    let savedRemaining = max(1, defaults.integer(forKey: StorageKey.legacyPausedRemainingSeconds))
+                    loaded = [CountdownTimer(
+                        totalSeconds: savedTotal,
+                        remainingSeconds: savedRemaining,
+                        isPaused: true,
+                        targetEndDate: nil
+                    )]
+                } else {
+                    let endTimestamp = defaults.double(forKey: StorageKey.legacyTargetEndDate)
+                    if endTimestamp > 0 {
+                        let endDate = Date(timeIntervalSince1970: endTimestamp)
+                        let diff = Int(ceil(endDate.timeIntervalSinceNow))
+                        loaded = [CountdownTimer(
+                            totalSeconds: savedTotal,
+                            remainingSeconds: max(0, diff),
+                            isPaused: false,
+                            targetEndDate: endDate
+                        )]
+                    }
+                }
             }
+            clearLegacyState()
+        }
 
-            let savedEndDate = Date(timeIntervalSince1970: endTimestamp)
-            let diff = Int(ceil(savedEndDate.timeIntervalSinceNow))
+        guard !loaded.isEmpty else { return }
 
-            if diff > 0 {
-                // 尚未结束：无缝接续剩余时长
-                self.targetEndDate = savedEndDate
-                self.remainingSeconds = diff
-                self.isRunning = true
-                self.isPaused = false
-                scheduleTicker()
-            } else {
-                // 在 App 关闭期间已经自然倒计时结束：立即完成并触发通知
-                self.remainingSeconds = 0
-                self.isRunning = false
-                self.isPaused = false
-                clearPersistedState()
-                clearPendingNotification()
+        var active: [CountdownTimer] = []
+        var expired: [CountdownTimer] = []
 
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-                    self?.complete()
+        for var item in loaded {
+            guard item.totalSeconds > 0 else { continue }
+            if item.isPaused {
+                item.remainingSeconds = max(1, item.remainingSeconds)
+                item.targetEndDate = nil
+                active.append(item)
+            } else if let target = item.targetEndDate {
+                let diff = Int(ceil(target.timeIntervalSinceNow))
+                if diff > 0 {
+                    item.remainingSeconds = diff
+                    active.append(item)
+                } else {
+                    item.remainingSeconds = 0
+                    clearPendingNotification(for: item.id)
+                    expired.append(item)
+                }
+            }
+        }
+
+        timers = active
+        persistState()
+        ensureTickerState()
+
+        if !expired.isEmpty {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                guard let self else { return }
+                SoundManager.shared.playCompletionSound()
+                for finished in expired {
+                    self.onCompletion?(finished)
                 }
             }
         }
     }
 
     // MARK: - 心跳与自然时间校准
+
+    private func ensureTickerState() {
+        if hasRunningTimer {
+            if ticker == nil {
+                scheduleTicker()
+            }
+        } else {
+            ticker?.invalidate()
+            ticker = nil
+        }
+    }
 
     private func scheduleTicker() {
         ticker?.invalidate()
@@ -238,61 +408,86 @@ final class TimerManager {
 
     /// 与当前墙上时间（Wall Clock）进行绝对时间差同步，杜绝任何休眠或节流导致的漂移
     private func syncWithNaturalTime() {
-        guard isRunning, !isPaused else { return }
-        guard let target = targetEndDate else { return }
-
-        let diff = Int(ceil(target.timeIntervalSinceNow))
-        if diff > 0 {
-            remainingSeconds = diff
-        } else {
-            remainingSeconds = 0
-            complete()
+        guard hasRunningTimer else {
+            ensureTickerState()
+            return
         }
-    }
 
-    private func complete() {
-        ticker?.invalidate()
-        ticker = nil
-        isRunning = false
-        isPaused = false
-        targetEndDate = nil
+        var updated: [CountdownTimer] = []
+        var completed: [CountdownTimer] = []
+        var didChange = false
 
-        clearPersistedState()
-        clearPendingNotification()
+        for var item in timers {
+            if item.isPaused {
+                updated.append(item)
+                continue
+            }
+            guard let target = item.targetEndDate else {
+                updated.append(item)
+                continue
+            }
 
-        // 播放自选结束音效
-        SoundManager.shared.playCompletionSound()
+            let diff = Int(ceil(target.timeIntervalSinceNow))
+            if diff > 0 {
+                if item.remainingSeconds != diff {
+                    item.remainingSeconds = diff
+                    didChange = true
+                }
+                updated.append(item)
+            } else {
+                item.remainingSeconds = 0
+                completed.append(item)
+                didChange = true
+            }
+        }
 
-        // 触发持续弹窗
-        onCompletion?()
+        if didChange {
+            timers = updated
+        }
+
+        if !completed.isEmpty {
+            for finished in completed {
+                clearPendingNotification(for: finished.id)
+            }
+            persistState()
+            ensureTickerState()
+
+            // 同一时刻多个倒计时到期只播放一次音效，避免音频叠加
+            SoundManager.shared.playCompletionSound()
+            for finished in completed {
+                onCompletion?(finished)
+            }
+        }
     }
 
     // MARK: - 系统通知
 
-    private func scheduleNotification(at targetDate: Date, durationSeconds: Int) {
-        let content = UNMutableNotificationContent()
-        content.title = "Time Drop"
-        let m = durationSeconds / 60
-        content.body = m > 0 ? "倒计时已完成（\(m) 分钟）" : "倒计时已完成"
-        content.sound = .default
-
+    private func scheduleNotification(for timer: CountdownTimer) {
+        guard let targetDate = timer.targetEndDate else { return }
         let interval = targetDate.timeIntervalSinceNow
         guard interval > 0 else { return }
 
+        let content = UNMutableNotificationContent()
+        content.title = "TimeDrop"
+        let m = timer.totalSeconds / 60
+        content.body = L10n.notificationFinished(minutes: m)
+        // 倒计时结束时由 SoundManager 播放自选高质感音效，系统通知本身静音避免双重发声与打架
+        content.sound = nil
+
         let trigger = UNTimeIntervalNotificationTrigger(timeInterval: interval, repeats: false)
         let request = UNNotificationRequest(
-            identifier: "timedrop.completion",
+            identifier: timer.notificationIdentifier,
             content: content,
             trigger: trigger
         )
 
-        clearPendingNotification()
+        clearPendingNotification(for: timer.id)
         UNUserNotificationCenter.current().add(request)
     }
 
-    private func clearPendingNotification() {
+    private func clearPendingNotification(for id: UUID) {
         UNUserNotificationCenter.current().removePendingNotificationRequests(
-            withIdentifiers: ["timedrop.completion"]
+            withIdentifiers: ["timedrop.completion.\(id.uuidString)"]
         )
     }
 }

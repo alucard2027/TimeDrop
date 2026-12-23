@@ -67,38 +67,35 @@ enum DragDistanceMapper {
     }
 
     /// 像素距离 → UI 显示字符串
+    @MainActor
     static func displayString(fromPixels px: CGFloat) -> String {
         guard px >= cancelThreshold else { return "" }
         let secs = seconds(fromPixels: px)
         return formatDuration(seconds: secs)
     }
 
-    /// 将秒数格式化为人类可读字符串（如 "5 分钟"、"1 小时 30 分钟" 或 "12 小时"）
+    /// 将秒数格式化为人类可读字符串（如 "5 分钟" / "5 min"、"1 小时 30 分钟" / "1 hr 30 min"）
+    @MainActor
     static func formatDuration(seconds secs: Int) -> String {
         let totalMins = secs / 60
         let hours = totalMins / 60
         let mins = totalMins % 60
-
-        switch (hours, mins) {
-        case (0, let m):
-            return "\(m) 分钟"
-        case (let h, 0):
-            return "\(h) 小时"
-        case (let h, let m):
-            return "\(h) 小时 \(m) 分钟"
-        }
+        return L10n.formatDuration(hours: hours, mins: mins)
     }
 
-    /// 计算倒计时结束的具体时刻字符串（如 "将在 18:30 提醒"）
+    /// 计算倒计时结束的具体时刻字符串（如 "将在 18:30 提醒" / "Ends at 18:30"）
+    @MainActor
     static func targetTimeString(fromPixels px: CGFloat) -> String {
-        guard px >= cancelThreshold else { return "继续往下拉设置时间" }
+        guard px >= cancelThreshold else { return L10n.pullToSetTime }
         let secs = seconds(fromPixels: px)
         guard secs > 0 else { return "" }
         
         let targetDate = Date().addingTimeInterval(TimeInterval(secs))
         let formatter = DateFormatter()
+        // 固定 POSIX 区域，避免中文 12 小时制系统下出现 "Ends at 晚上8:54" 混排
+        formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "HH:mm"
-        return "将在 \(formatter.string(from: targetDate)) 提醒"
+        return L10n.endsAt(time: formatter.string(from: targetDate))
     }
 
     /// 进度比例 0.0~1.0（用于绘制）
