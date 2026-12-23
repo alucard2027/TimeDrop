@@ -579,13 +579,17 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 }
 
-                Text(L10n.appTagline)
+                Text("\(L10n.appTagline) · v\(appVersion)")
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(.secondary)
             }
         }
         .frame(maxWidth: .infinity)
         .padding(.top, 38)
+    }
+
+    private var appVersion: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0"
     }
 
     // MARK: - 功能板块
