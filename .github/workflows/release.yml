@@ -1,0 +1,141 @@
+name: Release Time Drop
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.0.0). Leave empty to only build artifacts."
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: macos-26
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show toolchain versions
+        run: |
+          xcodebuild -version
+          xcrun swiftc --version
+
+      - name: Determine version
+        id: version
+        run: |
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [[ -n "${{ inputs.tag }}" ]]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="dev-$(git rev-parse --short HEAD)"
+          fi
+          CLEAN_VERSION="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$CLEAN_VERSION" >> "$GITHUB_OUTPUT"
+          echo "Building Time Drop version: $CLEAN_VERSION (tag: $TAG)"
+
+      - name: Build Universal Release binary
+        run: |
+          xcodebuild \
+            -project "Time Drop.xcodeproj" \
+            -scheme "Time Drop" \
+            -configuration Release \
+            -arch arm64 -arch x86_64 \
+            ONLY_ACTIVE_ARCH=NO \
+            build \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Ad-hoc sign & verify architectures
+        id: app
+        run: |
+          BUILT_PRODUCTS_DIR=$(xcodebuild \
+            -project "Time Drop.xcodeproj" \
+            -scheme "Time Drop" \
+            -configuration Release \
+            -arch arm64 -arch x86_64 \
+            ONLY_ACTIVE_ARCH=NO \
+            -showBuildSettings \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            2>/dev/null | grep "BUILT_PRODUCTS_DIR" | head -1 | awk '{print $3}')
+
+          APP_PATH="$BUILT_PRODUCTS_DIR/Time Drop.app"
+          echo "app_path=$APP_PATH" >> "$GITHUB_OUTPUT"
+
+          codesign --force --deep --sign - "$APP_PATH"
+          lipo -info "$APP_PATH/Contents/MacOS/Time Drop"
+          codesign -dv "$APP_PATH" 2>&1
+
+      - name: Package ZIP and DMG
+        id: package
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          APP_PATH="${{ steps.app.outputs.app_path }}"
+          OUT_DIR="${RUNNER_TEMP}/dist"
+          DMG_STAGE="${RUNNER_TEMP}/dmg-stage"
+
+          rm -rf "$OUT_DIR" "$DMG_STAGE"
+          mkdir -p "$OUT_DIR" "$DMG_STAGE"
+
+          ZIP_PATH="$OUT_DIR/TimeDrop-${VERSION}-universal.zip"
+          DMG_PATH="$OUT_DIR/TimeDrop-${VERSION}-universal.dmg"
+
+          # 1. Package ZIP (preserves symlinks & macOS metadata)
+          ditto -c -k --keepParent "$APP_PATH" "$ZIP_PATH"
+
+          # 2. Package DMG with Applications shortcut
+          cp -R "$APP_PATH" "$DMG_STAGE/"
+          ln -s /Applications "$DMG_STAGE/Applications"
+          hdiutil create \
+            -volname "Time Drop ${VERSION}" \
+            -srcfolder "$DMG_STAGE" \
+            -ov \
+            -format UDZO \
+            "$DMG_PATH"
+
+          echo "zip_path=$ZIP_PATH" >> "$GITHUB_OUTPUT"
+          echo "dmg_path=$DMG_PATH" >> "$GITHUB_OUTPUT"
+          ls -lh "$OUT_DIR"
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: TimeDrop-${{ steps.version.outputs.version }}-universal
+          path: |
+            ${{ steps.package.outputs.zip_path }}
+            ${{ steps.package.outputs.dmg_path }}
+
+      - name: Create GitHub Release
+        if: startsWith(steps.version.outputs.tag, 'v')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: Time Drop ${{ steps.version.outputs.tag }}
+          generate_release_notes: true
+          body: |
+            ### Downloads
+            - **`TimeDrop-${{ steps.version.outputs.version }}-universal.dmg`** — Drag-and-drop installer (recommended)
+            - **`TimeDrop-${{ steps.version.outputs.version }}-universal.zip`** — Archive containing `Time Drop.app`
+
+            Universal Binary (`arm64` + `x86_64`) for **macOS 26.0+**.
+
+            ### First Launch Note (Ad-hoc Signed)
+            This build is ad-hoc signed without Apple notarization. If macOS blocks the first launch, allow it in **System Settings → Privacy & Security → Open Anyway**, or run:
+            ```bash
+            xattr -cr "/Applications/Time Drop.app"
+            ```
+          files: |
+            ${{ steps.package.outputs.dmg_path }}
+            ${{ steps.package.outputs.zip_path }}
