@@ -33,10 +33,10 @@ struct CompletionView: View {
     @State private var confettiTrigger = 0
 
     @Environment(\.colorScheme) private var systemColorScheme
-    @AppStorage("timedrop.dialStyle") private var dialStyleRaw: String = DragDialStyle.classic.rawValue
+    @AppStorage("timedrop.dialStyle") private var dialStyleRaw: String = DragDialStyle.soft.rawValue
 
-    /// 表盘选了「柔光卡片」时，完成提醒同步切换为新拟态风格
-    private var isSoftStyle: Bool { DragDialStyle(rawValue: dialStyleRaw) == .soft }
+    /// 表盘选了「柔光卡片」时，完成提醒同步切换为新拟态风格（默认柔光卡片）
+    private var isSoftStyle: Bool { (DragDialStyle(rawValue: dialStyleRaw) ?? .soft) == .soft }
     private var softPalette: SoftPalette { SoftPalette(isDark: isDarkTheme) }
 
     /// 直接与系统/应用当前外观模式挂钩（由 AppAppearanceMode 统一驱动 NSApp.appearance）

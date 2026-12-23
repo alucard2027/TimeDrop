@@ -423,7 +423,7 @@ struct SettingsView: View {
     @State private var viewportHeight: CGFloat = 0
 
     @AppStorage(AppAppearanceMode.storageKey) private var appearanceModeRaw: String = AppAppearanceMode.system.rawValue
-    @AppStorage("timedrop.dialStyle") private var dialStyleRaw: String = DragDialStyle.classic.rawValue
+    @AppStorage("timedrop.dialStyle") private var dialStyleRaw: String = DragDialStyle.soft.rawValue
     @AppStorage("timedrop.pullSound") private var pullSoundRaw: String = PullSoundEffect.clockwork.rawValue
     @AppStorage("timedrop.completionSound") private var completionSoundRaw: String = CompletionSoundEffect.glass.rawValue
 
@@ -460,7 +460,7 @@ struct SettingsView: View {
 
     private var currentDialStyle: Binding<DragDialStyle> {
         Binding(
-            get: { DragDialStyle(rawValue: dialStyleRaw) ?? .classic },
+            get: { DragDialStyle(rawValue: dialStyleRaw) ?? .soft },
             set: { dialStyleRaw = $0.rawValue }
         )
     }
@@ -571,15 +571,15 @@ struct SettingsView: View {
                 .frame(width: 60, height: 60)
 
             VStack(spacing: 3) {
-                HStack(spacing: 6) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text("TimeDrop")
                         .font(.system(size: 17, weight: .bold, design: .rounded))
-                    Text(L10n.preferencesTitle)
-                        .font(.system(size: 13.5, weight: .semibold, design: .rounded))
+                    Text("v\(appVersion)")
+                        .font(.system(size: 12, weight: .semibold, design: .rounded))
                         .foregroundStyle(.secondary)
                 }
 
-                Text("\(L10n.appTagline) · v\(appVersion)")
+                Text(L10n.appTagline)
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(.secondary)
             }

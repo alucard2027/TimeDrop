@@ -78,8 +78,8 @@ enum AppAppearanceMode: String, CaseIterable, Identifiable {
 
 // MARK: - 表盘样式
 enum DragDialStyle: String, CaseIterable, Identifiable {
-    case classic = "classic"
     case soft = "soft"
+    case classic = "classic"
 
     var id: String { rawValue }
 
@@ -178,9 +178,9 @@ struct DragOverlayView: View {
 
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorScheme) private var systemColorScheme
-    @AppStorage("timedrop.dialStyle") private var dialStyleRaw: String = DragDialStyle.classic.rawValue
+    @AppStorage("timedrop.dialStyle") private var dialStyleRaw: String = DragDialStyle.soft.rawValue
 
-    private var dialStyle: DragDialStyle { DragDialStyle(rawValue: dialStyleRaw) ?? .classic }
+    private var dialStyle: DragDialStyle { DragDialStyle(rawValue: dialStyleRaw) ?? .soft }
 
     /// 直接与系统/应用当前外观模式挂钩（由 AppAppearanceMode 统一驱动 NSApp.appearance）
     private var isDarkTheme: Bool { systemColorScheme == .dark }
