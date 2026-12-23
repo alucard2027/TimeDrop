@@ -31,6 +31,20 @@ Hold the menu bar icon and pull down to set a countdown effortlessly.
 - **Low Energy Footprint**: Observation-driven menu bar updates (`@Observable`) with zero idle refresh timers; adaptive polling (30Hz idle / 60Hz dragging).
 - **Launch at Login & Recovery**: Uses `SMAppService` for launch at login and keeps wall-clock accuracy across app restarts and Mac sleep/wake cycles.
 
+## Install & Run
+
+1. Download the latest **`TimeDrop-*-universal.dmg`** (or `.zip`) from [Releases](https://github.com/alucard2027/TimeDrop/releases).
+2. Drag **`Time Drop.app`** into **Applications** (`/Applications`).
+3. **First launch (Ad-hoc signed)**: This app is ad-hoc signed without Apple notarization. If macOS blocks it on the first open:
+   - Go to **System Settings → Privacy & Security**, scroll down, and click **Open Anyway**; **or**
+   - Run the following command in Terminal once:
+     ```bash
+     xattr -cr "/Applications/Time Drop.app"
+     ```
+4. **Usage**:
+   - Hold the **timer icon** in the menu bar and **pull down** to set a duration (1 min – 12 hours). Release to start; pull back up or press `ESC` to cancel.
+   - Right-click the menu bar icon to **Pause / Resume**, **Cancel**, open **Preferences**, or **Quit**.
+
 ## Requirements
 
 - **OS**: macOS 26.0 or later (tailored for macOS 27)
